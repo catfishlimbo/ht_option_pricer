@@ -1,0 +1,9 @@
+build
+dist
+ht_option_pricer.egg-info
+ht_option_pricer-*
+__pycache__/
+*.pyc
+.vscode/
+test/
+.trae/

@@ -1,0 +1,2 @@
+class NormalDist:
+    pass
