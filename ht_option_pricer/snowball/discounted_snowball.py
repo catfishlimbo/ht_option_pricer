@@ -405,7 +405,7 @@ class DiscountedSnowball(BasePricerSnowball):
         if self.val_date2 and (self.val_date2 != int(self.val_date2)):
             if self.t_steps >= 1 and self.val_date2 > self.val_date_int:
                 # 目标在网格起点之后：从val_date_int+1的收盘节点后退到val_date2
-                start_col = 1
+                start_col = self.TimeStepsPerDay
                 dt2 = (self.val_date_int + 1 - self.val_date2) / self.year_base
             else:
                 # 目标在网格起点之前或相同：从val_date_int收盘节点后退到val_date2
@@ -419,14 +419,37 @@ class DiscountedSnowball(BasePricerSnowball):
             # val_date2是整数时：说明在收盘时点，不推进，只做phoenix/margin调整
             noki_matrix2 = noki_matrix2 + self.paid_phoenix_value - self.notional * self.margin_rate
 
-        return ki_matrix[:, :2], noki_matrix[:, :2], noki_matrix2[:, :2]
+        keep_cols = min(noki_matrix.shape[1], 2 * self.TimeStepsPerDay + 1)
+        return ki_matrix[:, :keep_cols], noki_matrix[:, :keep_cols], noki_matrix2[:, :keep_cols]
+
+    def get_phoenix_carry(self, spot=None):
+        spot = self.spot if spot is None else spot
+        obs_dates = np.asarray(self.ko_obs_dates)
+        obs_mask = obs_dates == self.val_date_int
+        obs_ids = np.where(obs_mask)[0]
+
+        if len(obs_ids) == 0:
+            return np.zeros_like(spot, dtype=float) if hasattr(spot, '__len__') else 0.0
+
+        spot_array = np.asarray(spot)
+        carry = np.zeros_like(spot_array, dtype=float)
+        for obs_id in obs_ids:
+            is_paid = self.sign * (spot_array - self.phoenix_barriers[obs_id]) > 0
+            carry += np.where(is_paid, self.notional * self.phoenix_coupons[obs_id], 0.0)
+
+        return carry.item() if np.ndim(carry) == 0 else carry
+
+    def get_theta(self, spot=None):
+        spot = self.spot if spot is None else spot
+        if self.expiry:
+            return 0.0
+        return self.get_pv_t2(spot) + self.get_phoenix_carry(spot) - self.get_pv(spot)
 
     def optimize_pv_greeks(self, is_pv_only=False):
         """
         优化计算PV和delta
         is_pv_only: 是否只计算PV
         """
-        
         # 计算价格
         price1 = self.get_pv()
         price2 = self.get_pv2()

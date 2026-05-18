@@ -48,7 +48,7 @@ class BasePricerSnowball:
     ):
 
         self.is_optimized = is_optimized
-        
+
         val_date_int = int(val_date)
         self.val_idx = (val_date if val_date <= end_date else end_date) - val_date_int
         self.intraday = (self.val_idx > 0)
@@ -65,7 +65,7 @@ class BasePricerSnowball:
         self.ko_obs_dates = ko_obs_dates
 
         # 奇异需求(20250403)：强行将除end date外的收盘估值按照次日开盘估值进行计算。
-        # 如val_date = 2，则实际按照val_date = 2.00001计算，即第三日刚开盘的时点。
+        # 如val_date = 2，则实际按照val_date = 2.00001计算，即第三日刚开盘的时点
         # if not self.expiry:
         #     self.val_date = val_date if (val_date - int(val_date) > 0) else val_date + 0.00001
         #     self.val_date_int = int(self.val_date)
@@ -296,6 +296,34 @@ class BasePricerSnowball:
         pv_t2 = self.get_pv_t2(spot)
         return pv_t2 - self.get_pv(spot)
 
+    def get_theta2(self, spot=None, ki_flag=False):
+        spot = spot if spot else self.spot
+        if self.expiry:
+            return 0.0
+
+        matrix = self.ki_matrix if (self.ki_flag or ki_flag) else self.noki_matrix2
+
+        if self.val_date2 != int(self.val_date2):
+            if self.val_date2 > self.val_date_int:
+                dt = (self.val_date_int + 1 - self.val_date2) / self.year_base
+                target_col = 2 * self.TimeStepsPerDay
+            elif self.val_date2 < self.val_date_int:
+                dt = (self.val_date_int - self.val_date2) / self.year_base
+                target_col = self.TimeStepsPerDay
+            if target_col >= matrix.shape[1]:
+                pv_t2 = np.zeros_like(spot, dtype=float) if hasattr(spot, '__len__') else 0.0
+            else:
+                intraday_pv = self.intraday_value(matrix[:, target_col], dt)
+                pv_t2 = np.interp(spot, self.S_grid[1: -1], intraday_pv)
+        else:
+            target_col = self.TimeStepsPerDay
+            if target_col >= matrix.shape[1]:
+                pv_t2 = np.zeros_like(spot, dtype=float) if hasattr(spot, '__len__') else 0.0
+            else:
+                pv_t2 = np.interp(spot, self.S_grid, matrix[:, target_col])
+
+        return pv_t2 - self.get_pv2(spot)
+
     def get_rho(self, spot=None):
         spot = spot if spot else self.spot
         if self.ki_flag:
@@ -487,4 +515,3 @@ class BasePricerSnowball:
         return delta
 
         
-
