@@ -227,17 +227,17 @@ class DiscountedSnowball(BasePricerSnowball):
             phoenix_coupon_last = np.where(S_grid > phoenix_barriers[-1], phoenix_coupons[-1], 0)
             
             mask_ko = S_grid >= ko_barriers[-1]
-            mask_ki = (~mask_ko) & (S_grid >= self.ki_barrier)
-            mask_else = (~mask_ko) & (~mask_ki)
+            mask_no_kiko = (~mask_ko) & (S_grid >= self.ki_barrier)
+            mask_ki = (~mask_ko) & (~mask_no_kiko)
             
             enhanced_pay_last = self.enhanced_payment(S_grid, -1)
             
             noki_matrix[mask_ko, t_steps] = notional * (ko_coupons[-1] + phoenix_coupon_last[mask_ko] - swap_coupons[-1]
                                                       + margin_rate + enhanced_pay_last[mask_ko])
                                                       
-            noki_matrix[mask_ki, t_steps] = notional * (self.no_ko_coupon + phoenix_coupon_last[mask_ki] - swap_coupons[-1] + margin_rate)
+            noki_matrix[mask_no_kiko, t_steps] = notional * (self.no_ko_coupon + phoenix_coupon_last[mask_no_kiko] - swap_coupons[-1] + margin_rate)
             
-            noki_matrix[mask_else, t_steps] = ki_matrix[mask_else, t_steps]
+            noki_matrix[mask_ki, t_steps] = ki_matrix[mask_ki, t_steps]
 
             # 下边界条件优化
             noki_matrix[0, :t_steps] = ki_matrix[0, :t_steps]
@@ -285,15 +285,15 @@ class DiscountedSnowball(BasePricerSnowball):
             phoenix_coupon_last = np.where(S_grid < phoenix_barriers[-1], phoenix_coupons[-1], 0)
             
             mask_ko = S_grid <= ko_barriers[-1]
-            mask_ki = (~mask_ko) & (S_grid <= self.ki_barrier)
-            mask_else = (~mask_ko) & (~mask_ki)
+            mask_no_kiko = (~mask_ko) & (S_grid <= self.ki_barrier)
+            mask_ki = (~mask_ko) & (~mask_no_kiko)
             
             enhanced_pay_last = self.enhanced_payment(S_grid, -1)
             
             noki_matrix[mask_ko, t_steps] = notional * (ko_coupons[-1] + phoenix_coupon_last[mask_ko] - swap_coupons[-1]
                                                       + margin_rate + enhanced_pay_last[mask_ko])
-            noki_matrix[mask_ki, t_steps] = notional * (self.no_ko_coupon + phoenix_coupon_last[mask_ki] - swap_coupons[-1] + margin_rate)
-            noki_matrix[mask_else, t_steps] = ki_matrix[mask_else, t_steps]
+            noki_matrix[mask_no_kiko, t_steps] = notional * (self.no_ko_coupon + phoenix_coupon_last[mask_no_kiko] - swap_coupons[-1] + margin_rate)
+            noki_matrix[mask_ki, t_steps] = ki_matrix[mask_ki, t_steps]
 
             # 下边界条件，敲出，s = Smin
             k_indices = np.searchsorted(obs_idx, np.arange(t_steps), side='left')

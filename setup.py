@@ -4,7 +4,7 @@ from setuptools import setup, find_packages
 # VERSION = "0.0.1" # 测试版本号默认0.0.1
 # git tag -a v0.1.16b1 -m "version 0.1.16b1"
 # git push origin --tags
-VERSION = "0.1.19b1"
+VERSION = "0.1.20b3"
 
 def filter_package():
     packages = []
@@ -37,6 +37,6 @@ setup(name="ht_option_pricer",
       )
 
 # user, pypi2023
-# py -m build
-# py -m twine upload ./dist/* --repository-url=http://10.3.212.1:9001 -u user -p pypi2023
+# python -m build
+# python -m twine upload ./dist/* --repository-url=http://10.3.212.1:9001 -u user -p pypi2023
 # pip install ht_option_pricer --upgrade -i http://10.3.212.1:9001 --trusted-host 10.3.212.1

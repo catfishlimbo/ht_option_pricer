@@ -1,12 +1,11 @@
 import numpy as np
-from math import sqrt, exp
+import re
 from scipy.linalg import solve_banded
 from scipy.linalg.lapack import dgttrf, dgttrs
-from ht_option_pricer.protos.protos import *
-from ht_option_pricer.base_function.critical_point_grid import CriticalPointGrid
+from ht_option_pricer.protos.protos import OptionType
 
 
-class BaseDoubleBarriersPricer:
+class BaseAirbagFusingPricer:
 
     t_steps: int
     dt: float
@@ -18,6 +17,32 @@ class BaseDoubleBarriersPricer:
     middle_ids: np.ndarray
     a: np.ndarray
     c: np.ndarray
+
+    @staticmethod
+    def __critical_point_grid(max_point, critical_point1, critical_point2, steps):
+        success = False
+        if critical_point2:
+            critical_segment = round(abs(critical_point1 - critical_point2), 8)
+            segment_num = max(int(critical_segment / max_point * steps), 2)
+            interval = 0.0
+            min_point = 0.0
+            for i in range(int(segment_num * 0.9), segment_num * 2):
+                interval = critical_segment / i
+                match = re.search(r'\.(\d+)$', str(interval))
+                if match and len(match.group(1)) <= 6:
+                    success = True
+                    break
+            if success:
+                steps = int(max_point / interval)
+                left_point = min(critical_point1, critical_point2)
+                left_num = int(left_point / max_point * steps)
+                min_point = round(left_point - left_num * interval, 8)
+                return np.arange(steps + 1) * interval + min_point, interval, steps
+
+        segment_num = max(int(critical_point1 / max_point * steps) - 1, 1)
+        interval = round(critical_point1 / segment_num, 4)
+        min_point = critical_point1 - segment_num * interval
+        return np.arange(steps + 1) * interval + min_point, interval, steps
 
     def __init__(
             self,
@@ -37,11 +62,12 @@ class BaseDoubleBarriersPricer:
             option_type=OptionType.call,    # 期权类型
             year_base=245,                  # 每年交易日天数
             s_steps=4000,                   # S网格点数
-            time_steps_per_day=2,           # 每日时间步数
+            time_steps_per_day=1,           # 每日时间步数
             cal_vega=True,                  # 是否计算Vega
-            cal_rho=True,                  # 是否计算Rho
-            cal_phi=True,                  # 是否计算Phi
+            cal_rho=True,                   # 是否计算Rho
+            cal_phi=True,                   # 是否计算Phi
             quantity=1.0,                   # 交易数量
+            grid_method='fixed',         # 网格生成方法，可选fixed或者critical
     ):
 
         val_date_int = int(val_date)
@@ -67,6 +93,7 @@ class BaseDoubleBarriersPricer:
         self.TimeStepsPerDay = time_steps_per_day
         self.s_steps = s_steps
         self.quantity = quantity
+        self.grid_method = grid_method
 
         self.ds = 0.005
         self.dv = 0.01
@@ -82,7 +109,7 @@ class BaseDoubleBarriersPricer:
         }
         if self.option_type not in config_map:
             raise ValueError(f'Wrong Option Type: {self.option_type}')
-        self.sign, self.ki_grid_idx, self.ko_grid_idx = config_map[self.option_type]
+        self.sign = config_map[self.option_type][0]
 
         self.__calculate_grid()
         self.__calculate_barrier_indices()
@@ -109,16 +136,27 @@ class BaseDoubleBarriersPricer:
     def __calculate_grid(self):
         t_max = (self.end_idx - self.val_int_idx) / self.year_base
         self.t_steps = int((self.end_idx - self.val_int_idx) * self.TimeStepsPerDay)
-        self.dt = t_max / self.t_steps if self.t_steps > 0 else 0
-        self.T_grid = np.array([i * self.dt for i in range(0, self.t_steps + 1, 1)])
+        self.dt = t_max / self.t_steps if self.t_steps > 0 else 0.0
+        self.T_grid = np.arange(0, self.t_steps + 1) * self.dt
         self._t_max = t_max
 
         sigma3 = np.exp(
             (self.r - self.q - 0.5 * self.vol ** 2) * t_max
             + 3 * self.vol * np.sqrt(max(t_max, 1e-8))
         )
-        s_max = max(2, sigma3) * max(self.strike, self.spot)
+        s_max = max(2.0, sigma3) * max(self.strike, self.spot)
 
+        if self.grid_method == 'critical':
+            self.__calculate_critical_point_grid(s_max)
+        elif self.grid_method == 'fixed':
+            self.__calculate_fixed_grid(s_max)
+        else:
+            raise ValueError("grid_method must be 'critical' or 'fixed'")
+
+        self.ki_grid_idx = int(np.argmin(np.abs(self.S_grid - self.ki_barrier)))
+        self.ko_grid_idx = int(np.argmin(np.abs(self.S_grid - self.ko_barrier)))
+
+    def __calculate_critical_point_grid(self, s_max):
         critical_points = [self.ki_barrier, self.ko_barrier]
         valid_points = [p for p in critical_points if p is not None and 0 < p < s_max]
         valid_points = sorted(set(valid_points))
@@ -133,19 +171,64 @@ class BaseDoubleBarriersPricer:
             critical_point1 = self.strike
             critical_point2 = None
 
-        critical_point_grid = CriticalPointGrid(
-            max_point=s_max,
-            critical_point1=critical_point1,
-            critical_point2=critical_point2,
-            steps=self.s_steps
+        self.S_grid, self.delta_s, self.s_steps = self.__critical_point_grid(
+            s_max, critical_point1, critical_point2, self.s_steps
         )
-        self.S_grid = critical_point_grid.set_grid()
-        self.delta_s = critical_point_grid.interval
-        self.s_steps = critical_point_grid.steps
+
+    def __calculate_fixed_grid(self, s_max):
+        critical_points = sorted({
+            p for p in (self.ki_barrier, self.ko_barrier)
+            if p is not None and 0.0 < p < s_max
+        })
+
+        if len(critical_points) >= 2:
+            p1, p2 = critical_points[:2]
+            lengths = np.array([p1, p2 - p1, s_max - p2], dtype=float)
+            intervals = np.maximum(np.rint(self.s_steps * lengths / s_max).astype(int), 2)
+            diff = self.s_steps - int(intervals.sum())
+            intervals[np.argmax(intervals)] += diff
+            intervals = np.maximum(intervals, 2)
+
+            n1, n2, n3 = intervals.astype(int)
+            while n1 + n2 + n3 != self.s_steps:
+                if n1 + n2 + n3 > self.s_steps:
+                    idx = int(np.argmax([n1, n2, n3]))
+                    if idx == 0 and n1 > 2:
+                        n1 -= 1
+                    elif idx == 1 and n2 > 2:
+                        n2 -= 1
+                    elif idx == 2 and n3 > 2:
+                        n3 -= 1
+                    else:
+                        break
+                else:
+                    idx = int(np.argmax(lengths))
+                    if idx == 0:
+                        n1 += 1
+                    elif idx == 1:
+                        n2 += 1
+                    else:
+                        n3 += 1
+
+            grid_left = np.linspace(0.0, p1, n1, endpoint=False)
+            grid_middle = np.linspace(p1, p2, n2, endpoint=False)
+            grid_right = np.linspace(p2, s_max, n3 + 1, endpoint=True)
+            self.S_grid = np.concatenate([grid_left, grid_middle, grid_right])
+        elif len(critical_points) == 1:
+            p1 = critical_points[0]
+            n1 = max(int(self.s_steps * p1 / s_max), 2)
+            n1 = min(n1, self.s_steps - 2)
+            grid_left = np.linspace(0.0, p1, n1, endpoint=False)
+            grid_right = np.linspace(p1, s_max, self.s_steps - n1 + 1, endpoint=True)
+            self.S_grid = np.concatenate([grid_left, grid_right])
+        else:
+            self.S_grid = np.linspace(0.0, s_max, self.s_steps + 1)
+
+        self.delta_s = (self.S_grid[-1] - self.S_grid[0]) / (len(self.S_grid) - 1)
+        self.s_steps = len(self.S_grid) - 1
 
     def __calculate_barrier_indices(self):
 
-        #计算 ki_ids、ko_ids、middle_ids 的网格索引
         S = self.S_grid
         all_ids = np.arange(len(S))
 
@@ -156,44 +239,26 @@ class BaseDoubleBarriersPricer:
             ki_raw = np.where(S >= self.ki_barrier)[0]
             ko_raw = np.where(S <= self.ko_barrier)[0]
 
-        # 排除首尾边界点（边界通过 set_matrix 单独赋值）
         self.ki_ids = ki_raw[(ki_raw > 0) & (ki_raw < len(S) - 1)]
         self.ko_ids = ko_raw[(ko_raw > 0) & (ko_raw < len(S) - 1)]
 
-        # 中间区域（既非 ki 也非 ko）
         excluded = np.union1d(self.ki_ids, self.ko_ids)
         self.middle_ids = np.setdiff1d(all_ids, excluded)
-        # middle_ids 中也排除边界点，边界单独处理
         self.middle_ids = self.middle_ids[(self.middle_ids > 0) & (self.middle_ids < len(S) - 1)]
 
     def __calc_forward_grid(self, tau):
-        """
-          Call 多头 (sign=+1): PV = +(S*exp(-q*tau) - ki_strike*exp(-r*tau)) * ki_parti * qty
-          Put  空头 (sign=-1): PV = (ki_strike*exp(-r*tau) - S*exp(-q*tau)) * ki_parti * qty
-        """
         fwd_raw = self.S_grid * np.exp(-self.q * tau) - self.ki_strike * np.exp(-self.r * tau)
         return self.sign * fwd_raw * self.ki_participation * self.quantity
 
     def __ko_payoff_grid(self, spot_arr):
-        """
-        敲出收益：先发生敲出事件时的结算金额
-        Call (sign=+1):  (ko_barrier - strike) * ko_participation * qty
-        Put  (sign=-1):  (strike - ko_barrier) * ko_participation * qty
-        """
         payoff = self.sign * (self.ko_barrier - self.strike) * self.ko_participation * self.quantity
         return np.full_like(spot_arr, payoff, dtype=float)
 
     def __expiry_payoff_grid(self, spot_arr):
-        """
-        到期收益：未发生敲入敲出事件时的结算金额
-        Call:  max(S - strike, 0) * ko_participation * qty
-        Put:   max(strike - S, 0) * ko_participation * qty
-        """
         spot_arr = np.asarray(spot_arr)
         if self.sign > 0:
             return np.maximum(spot_arr - self.strike, 0.0) * self.ko_participation * self.quantity
-        else:
-            return np.maximum(self.strike - spot_arr, 0.0) * self.ko_participation * self.quantity
+        return np.maximum(self.strike - spot_arr, 0.0) * self.ko_participation * self.quantity
 
     def __calc_ki_pv(self, s, tau):
         fwd_raw = s * np.exp(-self.q * tau) - self.ki_strike * np.exp(-self.r * tau)
@@ -217,112 +282,112 @@ class BaseDoubleBarriersPricer:
         ko_full = self.__ko_payoff_grid(self.S_grid)
 
         for i in range(self.t_steps):
-                tau = self._t_max - self.T_grid[i]
-                ki_bc = self.__calc_ki_pv(s_ki, tau)
-                pv_matrix[self.ki_grid_idx, i] = ki_bc
-                pv_matrix[self.ko_grid_idx, i] = ko_bc
-                ki_full = self.__calc_forward_grid(tau)
-                ki_matrix[0, i]  = ki_full[0]
-                ki_matrix[-1, i] = ki_full[-1]
-                ko_matrix[0, i] = ko_full[0]
-                ko_matrix[-1, i] = ko_full[-1]
+            tau = self._t_max - self.T_grid[i]
+            ki_bc = self.__calc_ki_pv(s_ki, tau)
+            pv_matrix[self.ki_grid_idx, i] = ki_bc
+            pv_matrix[self.ko_grid_idx, i] = ko_bc
+            ki_full = self.__calc_forward_grid(tau)
+            ki_matrix[0, i] = ki_full[0]
+            ki_matrix[-1, i] = ki_full[-1]
+            ko_matrix[0, i] = ko_full[0]
+            ko_matrix[-1, i] = ko_full[-1]
 
         return pv_matrix, ki_matrix, ko_matrix
 
     def __thomas_matrix(self):
+        S = self.S_grid
+        Si = S[1:-1]
+        hm = Si - S[:-2]
+        hp = S[2:] - Si
 
-        J = self.S_grid[1:-1] / self.delta_s
-        self.a = 0.5 * ((self.vol * J) ** 2 - (self.r - self.q) * J)
-        b = -(self.vol * J) ** 2 - self.r
-        self.c = 0.5 * ((self.vol * J) ** 2 + (self.r - self.q) * J)
+        d1_l = -hp / (hm * (hm + hp))
+        d1_c = (hp - hm) / (hm * hp)
+        d1_u = hm / (hp * (hm + hp))
 
-        N = len(self.S_grid) - 2
+        d2_l = 2.0 / (hm * (hm + hp))
+        d2_c = -2.0 / (hm * hp)
+        d2_u = 2.0 / (hp * (hm + hp))
+
+        diff = 0.5 * self.vol ** 2 * Si ** 2
+        drift = (self.r - self.q) * Si
+
+        self.a = diff * d2_l + drift * d1_l
+        self.b = diff * d2_c + drift * d1_c - self.r
+        self.c = diff * d2_u + drift * d1_u
+
+        N = len(S) - 2
         self.ab = np.zeros((3, N))
-        self.ab[0, 1:] = -self.dt * self.c[:-1]   # 上对角（solve_banded 第0行）
-        self.ab[1, :]  = 1 - self.dt * b           # 主对角
-        self.ab[2, :-1] = -self.dt * self.a[1:]   # 下对角
+        self.ab[0, 1:] = -self.dt * self.c[:-1]
+        self.ab[1, :] = 1.0 - self.dt * self.b
+        self.ab[2, :-1] = -self.dt * self.a[1:]
 
-        # LU 分解（用于加速后续重复求解）
         dl = self.ab[2, :-1].copy()
-        d  = self.ab[1, :].copy()
+        d = self.ab[1, :].copy()
         du = self.ab[0, 1:].copy()
-        dl, d, du, du2, piv, info = dgttrf(
+        self._gt_dl, self._gt_d, self._gt_du, self._gt_du2, self._gt_piv, self._gt_info = dgttrf(
             dl, d, du, overwrite_dl=True, overwrite_d=True, overwrite_du=True
         )
-        self._gt_dl   = dl
-        self._gt_d    = d
-        self._gt_du   = du
-        self._gt_du2  = du2
-        self._gt_piv  = piv
-        self._gt_info = info
 
     def __thomas_solve(self, Z_input, Z_0, Z_1, dt=None):
-
-        if dt is None or abs(dt - self.dt) <= 1e-9:
-            Z = Z_input.copy()
-            Z[0]  += self.a[0]  * self.dt * Z_0
-            Z[-1] += self.c[-1] * self.dt * Z_1
-
-            if getattr(self, '_gt_info', 1) == 0:
-                x, info = dgttrs(
-                    self._gt_dl, self._gt_d, self._gt_du, self._gt_du2,
-                    self._gt_piv, Z, overwrite_b=1
-                )
-                if info == 0:
-                    return x
-            return solve_banded((1, 1), self.ab, Z, overwrite_b=True)
-
-        N = len(self.S_grid) - 2
-        ab_dt = np.zeros((3, N))
-        J  = self.S_grid[1:-1] / self.delta_s
-        a  = 0.5 * ((self.vol * J) ** 2 - (self.r - self.q) * J)
-        b  = -(self.vol * J) ** 2 - self.r
-        c  = 0.5 * ((self.vol * J) ** 2 + (self.r - self.q) * J)
-        ab_dt[0, 1:]  = -dt * c[:-1]
-        ab_dt[1, :]   = 1 - dt * b
-        ab_dt[2, :-1] = -dt * a[1:]
-
+        step = self.dt if dt is None else dt
         Z = Z_input.copy()
-        Z[0]  += a[0]  * dt * Z_0
-        Z[-1] += c[-1] * dt * Z_1
-        return solve_banded((1, 1), ab_dt, Z, overwrite_b=True)
+        Z[0] += self.a[0] * step * Z_0
+        Z[-1] += self.c[-1] * step * Z_1
+
+        if abs(step - self.dt) <= 1e-12 and getattr(self, '_gt_info', 1) == 0:
+            x, info = dgttrs(
+                self._gt_dl, self._gt_d, self._gt_du, self._gt_du2,
+                self._gt_piv, Z, overwrite_b=1
+            )
+            if info == 0:
+                return x
+
+        ab = self.ab
+        if abs(step - self.dt) > 1e-12:
+            ab = np.zeros((3, len(Z_input)))
+            ab[0, 1:] = -step * self.c[:-1]
+            ab[1, :] = 1.0 - step * self.b
+            ab[2, :-1] = -step * self.a[1:]
+        return solve_banded((1, 1), ab, Z, overwrite_b=True)
 
     def __get_bc(self, tau):
+        lower_s = self.S_grid[0]
+        upper_s = self.S_grid[-1]
+        lower_ki = self.__calc_ki_pv(lower_s, tau)
+        upper_ki = self.__calc_ki_pv(upper_s, tau)
+        ko_val = self._ko_bc
 
-        s_ki = self.S_grid[self.ki_grid_idx]
-        ki_bc = self.__calc_ki_pv(s_ki, tau)
+        if self.option_type == OptionType.call:
+            return lower_ki, ko_val, lower_ki, ko_val
+        return ko_val, upper_ki, ko_val, upper_ki
 
-        # 构建 pv/ko 的 [Z_0, Z_1]（左端=index0, 右端=index-1）
-        if self.ki_grid_idx == 0:
-            pv_lower, pv_upper = ki_bc, self._ko_bc
-            ko_lower, ko_upper = 0.0,  self._ko_bc
-        else:
-            pv_lower, pv_upper = self._ko_bc, ki_bc
-            ko_lower, ko_upper = self._ko_bc, 0.0
-
-        return pv_lower, pv_upper, ko_lower, ko_upper
+    def __apply_observation_condition(self, pv_matrix, ki_matrix, ko_matrix, col, tau):
+        ki_matrix[:, col] = self.__calc_forward_grid(tau)
+        ko_matrix[:, col] = self.__ko_payoff_grid(self.S_grid)
+        if len(self.ki_ids) > 0:
+            pv_matrix[self.ki_ids, col] = ki_matrix[self.ki_ids, col]
+        if len(self.ko_ids) > 0:
+            ko_pay = self.__ko_payoff_grid(self.S_grid[self.ko_ids])
+            pv_matrix[self.ko_ids, col] = ko_pay
+            ko_matrix[self.ko_ids, col] = ko_pay
 
     def calculate_pv_matrix(self):
-
         pv_matrix, ki_matrix, ko_matrix = self.set_matrix()
         self.__thomas_matrix()
         self._ko_bc = self.__calc_ko_pv(self.S_grid[self.ko_grid_idx])
+
+        if self.obs_idx <= self.t_steps:
+            self.__apply_observation_condition(pv_matrix, ki_matrix, ko_matrix, self.t_steps, 0.0)
 
         for i in range(self.t_steps - 1, self.obs_idx - 1, -1):
             tau = self._t_max - self.T_grid[i]
             pv_lower, pv_upper, _, _ = self.__get_bc(tau)
             pv_matrix[1:-1, i] = self.__thomas_solve(pv_matrix[1:-1, i + 1], pv_lower, pv_upper)
-            ki_forward = self.__calc_forward_grid(tau)
-            ki_matrix[:, i] = ki_forward
+            ki_matrix[:, i] = self.__calc_forward_grid(tau)
             ko_matrix[:, i] = self.__ko_payoff_grid(self.S_grid)
 
             if (self.t_steps - i) % self.TimeStepsPerDay == 0:
-                if len(self.ki_ids) > 0:
-                    pv_matrix[self.ki_ids, i] = ki_forward[self.ki_ids]
-
-                if len(self.ko_ids) > 0:
-                    ko_pay = self.__ko_payoff_grid(self.S_grid[self.ko_ids])
-                    pv_matrix[self.ko_ids, i] = ko_pay
+                self.__apply_observation_condition(pv_matrix, ki_matrix, ko_matrix, i, tau)
 
         for i in range(self.obs_idx - 1, -1, -1):
             tau = self._t_max - self.T_grid[i]
@@ -331,10 +396,9 @@ class BaseDoubleBarriersPricer:
             ki_matrix[:, i] = self.__calc_forward_grid(tau)
             ko_matrix[:, i] = self.__ko_payoff_grid(self.S_grid)
 
-        # 日内修正（intraday）：val_date 含小数时，额外推进一个小数天
         if self.intraday:
             dt_intra = (self.val_int_idx - self.val_idx) / self.year_base
-            tau_intra = max(self._t_max + dt_intra, 0.0)
+            tau_intra = max(self._t_max - dt_intra, 0.0)
             pv_lower, pv_upper, _, _ = self.__get_bc(tau_intra)
             pv_matrix[1:-1, 0] = self.__thomas_solve(pv_matrix[1:-1, 0], pv_lower, pv_upper, dt_intra)
             ki_matrix[:, 0] = self.__calc_forward_grid(tau_intra)
@@ -374,7 +438,7 @@ class BaseDoubleBarriersPricer:
         return ki_flag, ko_flag
 
     def is_ki_ko(self, spot):
-        return self.sign * (spot - self.ki_barrier) <= 0 or self.sign * (spot - self.ko_barrier) > 0
+        return self.sign * (spot - self.ki_barrier) <= 0 or self.sign * (spot - self.ko_barrier) >= 0
 
     def _interp(self, spot, pv_arr):
         return np.interp(spot, self.S_grid, pv_arr)
@@ -617,46 +681,57 @@ class BaseDoubleBarriersPricer:
         }
 
 if __name__ == '__main__':
-    # 基础参数配置
+    import pandas as pd
     base_params = {
-        'option_type': OptionType.put,
+        'option_type': OptionType.call,
         'val_date': 0,
         'obs_start_date': 0,
-        'vol': 0.15,
+        'vol': 0.09,
         'r': 0.03,
         'q': 0.03,
-        'strike': 2649,
-        'ki_barrier': 2780,
-        'ko_barrier': 2549,
-        'ki_strike': 2649,
+        'strike': 3497,
+        'ki_barrier': 3419.83,
+        'ko_barrier': 4546.1,
+        'ki_strike': 3497,
         'ki_participation': 1.0,
-        'ko_participation': 0.6,
-        'quantity': 1.0,
-        's_steps': 4000,
+        'ko_participation': 0.8,
+        'quantity': 1,
+        's_steps': 2000,
         'time_steps_per_day': 4,
         'cal_vega': True,
         'cal_rho': True,
         'cal_phi': True,
         'year_base': 245,
     }
-    
-    # 批量测试参数 - 根据图片中的标的价格和剩余天数
-    spot_list = [2600, 2650, 2700, 2750]
-    remaining_days_list = [40, 20, 1]
-    
-    # 输出表头
+
+    spot_list = [3497]
+    # spot_list = np.linspace(2850, 3650, 81).tolist()
+    remaining_days_list = [19]
+
     print(f"{'标的价格(S)':>12} {'剩余天数':>10} {'PV':>12} {'Delta':>12} {'Gamma':>12} {'Vega':>12} {'Theta':>12} {'Rho':>12}")
     print("-" * 100)
-    
-    # 批量计算
+    result_list = []
     for spot in spot_list:
         for remaining_days in remaining_days_list:
             params = base_params.copy()
             params['spot'] = spot
-            params['end_date'] = remaining_days  # 剩余天数即为到期日（从估值日0开始）
+            params['end_date'] = remaining_days
             
-            pricer = BaseDoubleBarriersPricer(**params)
+            pricer = BaseAirbagFusingPricer(**params)
             pv = pricer.get_pv()
             greeks = pricer.get_greeks()
             
             print(f"{spot:>12} {remaining_days:>10} {pv:>12.6f} {greeks['delta']:>12.6f} {greeks['gamma']:>12.6f} {greeks['vega']:>12.6f} {greeks['theta']:>12.6f} {greeks['rho']:>12.6f}")
+
+            result_list.append({
+                "标的价格": spot,
+                "剩余天数": remaining_days,
+                "期权PV": pv,
+                "Delta": greeks['delta'],
+                "Gamma": greeks['gamma'],
+                "Vega": greeks['vega'],
+                "Theta": greeks['theta'],
+                "Rho": greeks['rho'],
+            })
+    # df = pd.DataFrame(result_list)
+    # df.to_csv(r"D:\模型验证\正向熔断气囊greeks分析.csv")
